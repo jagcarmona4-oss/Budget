@@ -76,12 +76,18 @@
   .cal-nav h3{margin:0;font-size:16px;color:var(--txt);text-transform:none;letter-spacing:0;min-width:170px}
   .cyc{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:11px 13px;margin-bottom:9px}
   .cyc.short{border-color:var(--bad)}
+  /* ---- sync badge ---- */
+  .sync{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--muted)}
+  .sync .dot{width:8px;height:8px;border-radius:50%;background:var(--muted)}
+  .sync.ok .dot{background:var(--good)}
+  .sync.off .dot{background:var(--warn)}
+  .sync.bad .dot{background:var(--bad)}
 </style>
 </head>
 <body>
 <header>
   <h1>Personal Budget &amp; Debt Forecast</h1>
-  <p>Runs entirely in your browser. No internet, no uploads &mdash; data is saved locally on this machine only.</p>
+  <p>Runs in your browser and syncs to your private Supabase project. <span class="sync off" id="sync-badge"><i class="dot"></i><span id="sync-txt">checking sync…</span></span></p>
 </header>
 
 <div class="wrap">
@@ -323,7 +329,10 @@
   <section id="data" class="hide">
     <div class="panel">
       <h2>Save / load your data</h2>
-      <p class="note">Everything is stored in this browser's local storage on this computer. Nothing is ever sent anywhere. Use the buttons below to keep a backup file or move your budget to another machine.</p>
+      <p class="note">Every change is saved to this browser's local storage immediately, then synced in the background to your Supabase project so it follows you to another device. If Supabase can't be reached, everything still works locally and syncs next time it's back.</p>
+      <div class="row" style="margin-top:12px">
+        <span class="sync off" id="sync-badge-2"><i class="dot"></i><span id="sync-txt-2">checking sync…</span></span>
+      </div>
       <div class="row" style="margin-top:12px">
         <button class="primary" onclick="saveLocal()">Save now</button>
         <button onclick="exportJSON()">Download backup (.json)</button>
@@ -345,7 +354,7 @@
     </div>
   </section>
 
-  <footer>All calculations run locally in this file. Close and reopen anytime &mdash; your entries are remembered.</footer>
+  <footer>All calculations run locally in this file. Close and reopen anytime &mdash; your entries are remembered, and synced across devices via Supabase.</footer>
 </div>
 
 <script>
@@ -378,10 +387,8 @@ const DEFAULTS = {
 let S = load() || JSON.parse(JSON.stringify(DEFAULTS));
 
 function load(){ try{ const r=localStorage.getItem(KEY); return r?JSON.parse(r):null; }catch(e){ return null; } }
-function saveLocal(){
-  try{ localStorage.setItem(KEY, JSON.stringify(S));
-    msg('Saved to this browser at ' + new Date().toLocaleTimeString() + '.');
-  }catch(e){ msg('Could not save: ' + e.message); }
+function saveLocalOnly(){
+  try{ localStorage.setItem(KEY, JSON.stringify(S)); return true; }catch(e){ msg('Could not save locally: ' + e.message); return false; }
 }
 function msg(t){ const el=document.getElementById('save-msg'); if(el) el.textContent=t; }
 
@@ -1075,7 +1082,82 @@ $('c-anchor').addEventListener('change',function(){ S.income.anchor=this.value; 
 });
 $('f-rows').addEventListener('change',()=>renderSchedule(buildSchedule(180)));
 window.addEventListener('resize',()=>{ renderDash(); renderExpChart(); renderDebtCharts(); renderForecast(); });
-renderAll();
+
+/* ============================ SUPABASE SYNC ============================
+   Reuses the same Supabase project as TradeLog Pro. Uses its own table so
+   it never touches the `trades` or `discipline` tables.
+
+   Run this once in the Supabase SQL editor to enable it:
+
+     create table budget (id text primary key, data jsonb, updated_at timestamptz default now());
+     alter table budget enable row level security;
+     create policy anon_all on budget for all using (true) with check (true);
+
+   Without the table (or offline) this app just falls back to browser-only
+   storage, same as before. There's no per-user login — anyone with this
+   HTML file and the anon key below can read/write this one row, so treat
+   the file itself (and where you host it) as the access control.
+*/
+const SUPABASE_URL = 'https://lxkqqewbhijidehyvnde.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_b1CQbtRRsaXM8uWQH3tfWw_xPINGdzw';
+const BUDGET_API = SUPABASE_URL + '/rest/v1/budget';
+const BUDGET_HDR = {
+  'apikey': SUPABASE_KEY,
+  'Authorization': 'Bearer ' + SUPABASE_KEY,
+  'Content-Type': 'application/json'
+};
+const BUDGET_ROW_ID = 'budget-data';
+let remoteOK = false;
+
+function setSyncBadge(state, text){ // state: 'ok' | 'off' | 'bad'
+  ['sync-badge','sync-badge-2'].forEach(id=>{ const el=$(id); if(el) el.className='sync '+state; });
+  ['sync-txt','sync-txt-2'].forEach(id=>{ const el=$(id); if(el) el.textContent=text; });
+}
+
+async function pullBudget(){
+  try{
+    const r = await fetch(BUDGET_API + '?id=eq.' + BUDGET_ROW_ID, { headers: BUDGET_HDR });
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    const rows = await r.json();
+    remoteOK = true;
+    const remote = rows[0] && rows[0].data;
+    const haveLocal = !!load();
+    if(remote && typeof remote === 'object' && !haveLocal){
+      // brand-new device with nothing local yet — seed from the cloud
+      S = remote;
+    }
+    setSyncBadge('ok','synced to Supabase');
+  }catch(e){
+    remoteOK = false;
+    setSyncBadge('off','offline — saving locally only');
+  }
+}
+
+let pushTimer = null;
+function saveLocal(){
+  saveLocalOnly();
+  msg('Saved locally at ' + new Date().toLocaleTimeString() + '.');
+  if(!remoteOK) return;
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(()=>{
+    fetch(BUDGET_API, {
+      method:'POST',
+      headers: Object.assign({}, BUDGET_HDR, { Prefer:'resolution=merge-duplicates,return=minimal' }),
+      body: JSON.stringify({ id: BUDGET_ROW_ID, data: S, updated_at: new Date().toISOString() })
+    }).then(r=>{
+      if(!r.ok) throw new Error('HTTP '+r.status);
+      setSyncBadge('ok','synced to Supabase at '+new Date().toLocaleTimeString());
+    }).catch(e=>{
+      remoteOK = false;
+      setSyncBadge('bad','sync failed — saved locally only');
+    });
+  }, 800);
+}
+
+(async function init(){
+  await pullBudget();
+  renderAll();
+})();
 </script>
 </body>
 </html>
